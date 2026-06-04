@@ -35,23 +35,29 @@ class RowRecord:
 
 
 def compare_workbooks(old_path: Path, new_path: Path) -> dict[str, Any]:
-    old_wb = _load_workbook(old_path)
-    new_wb = _load_workbook(new_path)
+    old_formula_wb = _load_workbook(old_path)
+    new_formula_wb = _load_workbook(new_path)
+    old_value_wb = _load_workbook(old_path, data_only=True)
+    new_value_wb = _load_workbook(new_path, data_only=True)
 
-    sheet_names = list(dict.fromkeys([*old_wb.sheetnames, *new_wb.sheetnames]))
+    sheet_names = list(dict.fromkeys([*old_formula_wb.sheetnames, *new_formula_wb.sheetnames]))
     sheets = []
     totals = {"added": 0, "deleted": 0, "modified": 0, "unchanged": 0}
     warnings = []
 
     for sheet_name in sheet_names:
-        old_ws = old_wb[sheet_name] if sheet_name in old_wb.sheetnames else None
-        new_ws = new_wb[sheet_name] if sheet_name in new_wb.sheetnames else None
+        old_ws = old_value_wb[sheet_name] if sheet_name in old_value_wb.sheetnames else None
+        new_ws = new_value_wb[sheet_name] if sheet_name in new_value_wb.sheetnames else None
+        old_formula_ws = old_formula_wb[sheet_name] if sheet_name in old_formula_wb.sheetnames else None
+        new_formula_ws = new_formula_wb[sheet_name] if sheet_name in new_formula_wb.sheetnames else None
 
-        old_rows = _index_rows(old_ws, sheet_name, "旧表", warnings) if old_ws else {}
-        new_rows = _index_rows(new_ws, sheet_name, "新表", warnings) if new_ws else {}
+        old_rows = _index_rows(old_ws, sheet_name, "旧表", warnings, old_formula_ws) if old_ws else {}
+        new_rows = _index_rows(new_ws, sheet_name, "新表", warnings, new_formula_ws) if new_ws else {}
         max_column = max(
             old_ws.max_column if old_ws else 0,
             new_ws.max_column if new_ws else 0,
+            old_formula_ws.max_column if old_formula_ws else 0,
+            new_formula_ws.max_column if new_formula_ws else 0,
             _max_row_width(old_rows),
             _max_row_width(new_rows),
         )
@@ -125,8 +131,10 @@ def compare_workbooks(old_path: Path, new_path: Path) -> dict[str, Any]:
 
 
 def write_diff_report(old_path: Path, new_path: Path, result: dict[str, Any], report_path: Path) -> None:
-    old_wb = _load_workbook(old_path)
-    new_wb = _load_workbook(new_path)
+    old_formula_wb = _load_workbook(old_path)
+    new_formula_wb = _load_workbook(new_path)
+    old_value_wb = _load_workbook(old_path, data_only=True)
+    new_value_wb = _load_workbook(new_path, data_only=True)
     report_wb = Workbook()
     report_wb.remove(report_wb.active)
 
@@ -135,9 +143,33 @@ def write_diff_report(old_path: Path, new_path: Path, result: dict[str, Any], re
 
     for sheet_result in result["sheets"]:
         sheet_name = sheet_result["sheet_name"]
-        source_ws = new_wb[sheet_name] if sheet_name in new_wb.sheetnames else old_wb[sheet_name]
-        old_rows = _index_rows(old_wb[sheet_name], sheet_name, "旧表", []) if sheet_name in old_wb.sheetnames else {}
-        new_rows = _index_rows(new_wb[sheet_name], sheet_name, "新表", []) if sheet_name in new_wb.sheetnames else {}
+        source_ws = (
+            new_formula_wb[sheet_name]
+            if sheet_name in new_formula_wb.sheetnames
+            else old_formula_wb[sheet_name]
+        )
+        old_rows = (
+            _index_rows(
+                old_value_wb[sheet_name],
+                sheet_name,
+                "旧表",
+                [],
+                old_formula_wb[sheet_name],
+            )
+            if sheet_name in old_value_wb.sheetnames
+            else {}
+        )
+        new_rows = (
+            _index_rows(
+                new_value_wb[sheet_name],
+                sheet_name,
+                "新表",
+                [],
+                new_formula_wb[sheet_name],
+            )
+            if sheet_name in new_value_wb.sheetnames
+            else {}
+        )
         report_ws = report_wb.create_sheet(_safe_sheet_title(sheet_name))
 
         max_column = sheet_result["max_column"]
@@ -184,20 +216,32 @@ def write_diff_report(old_path: Path, new_path: Path, result: dict[str, Any], re
     report_wb.save(report_path)
 
 
-def _load_workbook(path: Path):
+def _load_workbook(path: Path, data_only: bool = False):
     try:
-        return load_workbook(path, data_only=False)
+        return load_workbook(path, data_only=data_only)
     except Exception as exc:
         raise CompareError(f"无法读取 Excel 文件：{path.name}") from exc
 
 
-def _index_rows(ws, sheet_name: str, label: str, warnings: list[str]) -> dict[str, RowRecord]:
+def _index_rows(
+    ws,
+    sheet_name: str,
+    label: str,
+    warnings: list[str],
+    formula_ws=None,
+) -> dict[str, RowRecord]:
     rows: dict[str, RowRecord] = {}
     id_counts: dict[str, int] = {}
     duplicate_ids: set[str] = set()
+    uncached_formulas: list[str] = []
+    max_column = max(ws.max_column, formula_ws.max_column if formula_ws else 0)
 
-    for row_number in range(DATA_START_ROW, ws.max_row + 1):
-        row_values = [ws.cell(row_number, column_index).value for column_index in range(1, ws.max_column + 1)]
+    max_row = max(ws.max_row, formula_ws.max_row if formula_ws else 0)
+    for row_number in range(DATA_START_ROW, max_row + 1):
+        row_values = [
+            _resolved_cell_value(ws, formula_ws, row_number, column_index, uncached_formulas)
+            for column_index in range(1, max_column + 1)
+        ]
         record_id = _normalize_id(row_values[0] if row_values else None)
         if not record_id:
             continue
@@ -216,8 +260,25 @@ def _index_rows(ws, sheet_name: str, label: str, warnings: list[str]) -> dict[st
     if duplicate_ids:
         duplicate_text = ", ".join(sorted(duplicate_ids, key=_natural_key)[:10])
         warnings.append(f"{label} sheet「{sheet_name}」存在重复 ID，已按出现顺序匹配：{duplicate_text}")
+    if uncached_formulas:
+        sample = ", ".join(uncached_formulas[:10])
+        warnings.append(
+            f"{label} sheet「{sheet_name}」有公式缺少缓存结果，已回退显示公式文本。"
+            f"如需显示具体内容，请用 Excel 打开并保存后再上传。位置示例：{sample}"
+        )
 
     return rows
+
+
+def _resolved_cell_value(ws, formula_ws, row_number: int, column_index: int, uncached_formulas: list[str]) -> Any:
+    value = ws.cell(row_number, column_index).value
+    formula_value = formula_ws.cell(row_number, column_index).value if formula_ws else None
+    if value is not None:
+        return value
+    if isinstance(formula_value, str) and formula_value.startswith("="):
+        uncached_formulas.append(f"{get_column_letter(column_index)}{row_number}")
+        return formula_value
+    return formula_value
 
 
 def _normalize_id(value: Any) -> str:
