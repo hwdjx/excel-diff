@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Excel 新旧表对比</title>
+    <link rel="stylesheet" href="{{ url_for('static', path='styles.css') }}" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <section class="toolbar">
+        <div>
+          <h1>Excel 新旧表对比</h1>
+          <p>上传旧表和新表，按每个 sheet 第一列 ID 标注新增、删除、修改。</p>
+        </div>
+        {% if result %}
+          <a class="download-button" href="/download/{{ result.job_id }}">下载差异报告</a>
+        {% endif %}
+      </section>
+
+      <section class="upload-panel">
+        <form action="/compare" method="post" enctype="multipart/form-data">
+          <label>
+            <span>旧表</span>
+            <input type="file" name="old_file" accept=".xlsx" required />
+          </label>
+          <label>
+            <span>新表</span>
+            <input type="file" name="new_file" accept=".xlsx" required />
+          </label>
+          <button type="submit">开始对比</button>
+        </form>
+      </section>
+
+      {% if error %}
+        <section class="error-panel">{{ error }}</section>
+      {% endif %}
+
+      {% if result %}
+        {% if result.warnings %}
+          <section class="warning-panel">
+            {% for warning in result.warnings %}
+              <div>{{ warning }}</div>
+            {% endfor %}
+          </section>
+        {% endif %}
+
+        <section class="summary-grid">
+          <div><strong>{{ result.totals.added }}</strong><span>新增</span></div>
+          <div><strong>{{ result.totals.deleted }}</strong><span>删除</span></div>
+          <div><strong>{{ result.totals.modified }}</strong><span>修改</span></div>
+          <div><strong>{{ result.totals.unchanged }}</strong><span>未变</span></div>
+        </section>
+
+        <section class="filters">
+          <label>
+            <span>Sheet</span>
+            <select id="sheetFilter">
+              <option value="">全部</option>
+              {% for sheet in result.sheets %}
+                <option value="{{ sheet.sheet_name }}">{{ sheet.sheet_name }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>
+            <span>类型</span>
+            <select id="typeFilter">
+              <option value="">全部</option>
+              <option value="added">新增</option>
+              <option value="deleted">删除</option>
+              <option value="modified">修改</option>
+            </select>
+          </label>
+          <label>
+            <span>ID 搜索</span>
+            <input id="searchInput" type="search" placeholder="输入 ID" />
+          </label>
+        </section>
+
+        <section class="sheet-list">
+          {% for sheet in result.sheets %}
+            <article class="sheet-block">
+              <header>
+                <h2>{{ sheet.sheet_name }}</h2>
+                <div class="sheet-stats">
+                  <span class="tag add">新增 {{ sheet.summary_counts.added }}</span>
+                  <span class="tag delete">删除 {{ sheet.summary_counts.deleted }}</span>
+                  <span class="tag modify">修改 {{ sheet.summary_counts.modified }}</span>
+                  <span class="tag neutral">未变 {{ sheet.summary_counts.unchanged }}</span>
+                </div>
+              </header>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>类型</th>
+                      <th>Sheet</th>
+                      <th>ID</th>
+                      <th>行号</th>
+                      <th>详情</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {% for row in sheet.added_rows %}
+                      <tr class="result-row" data-sheet="{{ sheet.sheet_name }}" data-type="added" data-id="{{ row.id }}">
+                        <td><span class="pill add">新增</span></td>
+                        <td>{{ sheet.sheet_name }}</td>
+                        <td>{{ row.id }}</td>
+                        <td>新表 {{ row.row }}</td>
+                        <td>{{ row.preview | join(" | ") }}</td>
+                      </tr>
+                    {% endfor %}
+                    {% for row in sheet.deleted_rows %}
+                      <tr class="result-row" data-sheet="{{ sheet.sheet_name }}" data-type="deleted" data-id="{{ row.id }}">
+                        <td><span class="pill delete">删除</span></td>
+                        <td>{{ sheet.sheet_name }}</td>
+                        <td>{{ row.id }}</td>
+                        <td>旧表 {{ row.row }}</td>
+                        <td>{{ row.preview | join(" | ") }}</td>
+                      </tr>
+                    {% endfor %}
+                    {% for row in sheet.modified_rows %}
+                      <tr class="result-row" data-sheet="{{ sheet.sheet_name }}" data-type="modified" data-id="{{ row.display_id }}">
+                        <td><span class="pill modify">修改</span></td>
+                        <td>{{ sheet.sheet_name }}</td>
+                        <td>{{ row.display_id }}</td>
+                        <td>旧表 {{ row.old_row }} / 新表 {{ row.new_row }}</td>
+                        <td>
+                          <div class="change-list">
+                            {% for change in row.changes %}
+                              <span>{{ change.column }}: {{ change.old_value }} → {{ change.new_value }}</span>
+                            {% endfor %}
+                          </div>
+                        </td>
+                      </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
+            </article>
+          {% endfor %}
+        </section>
+      {% endif %}
+    </main>
+
+    <script>
+      const sheetFilter = document.querySelector("#sheetFilter");
+      const typeFilter = document.querySelector("#typeFilter");
+      const searchInput = document.querySelector("#searchInput");
+      const rows = Array.from(document.querySelectorAll(".result-row"));
+
+      function applyFilters() {
+        const sheet = sheetFilter?.value || "";
+        const type = typeFilter?.value || "";
+        const query = (searchInput?.value || "").trim().toLowerCase();
+
+        rows.forEach((row) => {
+          const matchesSheet = !sheet || row.dataset.sheet === sheet;
+          const matchesType = !type || row.dataset.type === type;
+          const matchesQuery = !query || (row.dataset.id || "").toLowerCase().includes(query);
+          row.hidden = !(matchesSheet && matchesType && matchesQuery);
+        });
+      }
+
+      [sheetFilter, typeFilter, searchInput].forEach((control) => {
+        control?.addEventListener("input", applyFilters);
+      });
+    </script>
+  </body>
+</html>
